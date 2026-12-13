@@ -12,7 +12,7 @@ def batch_track(folder):
                 vids.append(os.path.join(root, f))
     for i in vids:
         VIDEO = cv2.VideoCapture(i)
-        mog = cv2.createBackgroundSubtractorMOG2(detectShadows=False)
+        mog = cv2.createBackgroundSubtractorMOG2(detectShadows=False, history=3000)
         cv2.namedWindow('Video', cv2.WINDOW_NORMAL)
         cv2.resizeWindow('Video', 1024, 768)
 
@@ -20,22 +20,29 @@ def batch_track(folder):
         time = 0
         con_d = []
         paused = False
+        d, b = feats_detect(VIDEO)
+        while True:
+            cv2.imshow('Video', b)
+            if cv2.waitKey(1000) & 0xFF == ord('q'):
+                break
 
         while ret:
             ret, frame = VIDEO.read()
             if frame is None:
                 break
-            frame = cv2.ximgproc.anisotropicDiffusion(frame, alpha=0.2, K=100, niters=3)
-            edges = log_abs(bg_subtract(img=frame, bgsubtractor=mog), sigma=0.3)
-            contour_d, highlighted_image = worms_track(edges, min=150, max=1500, time=time, ratio=0.8)
+            edges = bg_subtract(img=frame, bgsubtractor=mog)
+            contour_d, highlighted_image = worms_track(edges, min=100, max=1000, time=time, ratio=0.8)
             f = cv2.addWeighted(frame, 0.5,
                                 cv2.merge([highlighted_image, np.zeros_like(highlighted_image), highlighted_image]),
                                 0.9, 0)
             resized_frame = cv2.resize(f, (1024, 768))
+            frame_num = int(VIDEO.get(cv2.CAP_PROP_POS_FRAMES))
+            cv2.putText(resized_frame, f"Frame: {frame_num}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
             cv2.imshow('Video', resized_frame)
+
             time += 1
             con_d.append(contour_d)
-            key = cv2.waitKey(100) & 0xFF
+            key = cv2.waitKey(10) & 0xFF
             if key == ord('q'):
                 break
             elif key == ord(' '):
@@ -46,11 +53,6 @@ def batch_track(folder):
                     paused = False
                     break
 
-        d, b = feats_detect(VIDEO)
-        while True:
-            cv2.imshow('Video', b)
-            if cv2.waitKey(1000) & 0xFF == ord('q'):
-                break
 
         VIDEO.release()
         cv2.destroyAllWindows()
@@ -99,11 +101,9 @@ def worms_track(edges, min: int, max: int, ratio: float, time: int):
     highlighted = np.zeros_like(edges, dtype=np.uint8)
     for i, slice in enumerate(slices, 1):  # start from 1 because 0 is background
         contour_mask = (labeled_image[slice] == i)
-        filled = np.zeros_like(contour_mask, dtype=np.uint8)
-        peri = np.sum(contour_mask)
-        scipy.ndimage.binary_fill_holes(contour_mask, structure=np.ones((3, 3)), output=filled)
-        area = np.sum(filled)
-        if min < area < max and peri/area < ratio:
+        area = np.sum(contour_mask)
+
+        if min < area < max:
             cx, cy = np.mean(np.column_stack(np.where(contour_mask)), axis=0)
             highlighted[slice][contour_mask] = 255
             contour_data.append({
@@ -113,7 +113,6 @@ def worms_track(edges, min: int, max: int, ratio: float, time: int):
                 'centroid_y': int(cy + slice[0].start),
                 'area': area,
                 'convex_hull_area': int(scipy.spatial.ConvexHull(np.column_stack(np.where(contour_mask))).volume),
-                'circumference': peri,
                 'height': slice[0].stop - slice[0].start,
                 'width': slice[1].stop - slice[1].start})
     return pd.DataFrame(contour_data), highlighted
@@ -132,7 +131,7 @@ def median_frame(vid):
     return cv2.cvtColor(np.median(frames, axis=0).astype(np.uint8), cv2.COLOR_BGR2GRAY)
 
 
-def feats_detect(vid, min: int = 10000, max: int = 10000000, ksize: int = 7):
+def feats_detect(vid, min: int = 10000, max: int = 10000000, ksize: int = 9):
     """
 
     :param min:
@@ -142,10 +141,11 @@ def feats_detect(vid, min: int = 10000, max: int = 10000000, ksize: int = 7):
     :return:
     """
     # below bit is from me
-    morph = cv2.morphologyEx(median_frame(vid), cv2.MORPH_OPEN,cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize)))
+    #morph = cv2.morphologyEx(median_frame(vid), cv2.MORPH_OPEN,cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize)))
+    morph = cv2.GaussianBlur(median_frame(vid), (51, 51), 0)
     blur_gray = cv2.adaptiveThreshold(morph,255,cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY,35,2)
-    blur_gray3 = worms_track(log_abs(img = blur_gray, sigma=0.5), min = min, max = max, ratio = 1, time = 1)[1]
-    line_image = cv2.cvtColor(np.copy(blur_gray3) * 0, cv2.COLOR_GRAY2BGR)
+    # blur_gray3 = worms_track(blur_gray, min = min, max = max, ratio = 1, time = 1)[1]
+    line_image = cv2.cvtColor(np.copy(blur_gray) * 0, cv2.COLOR_GRAY2BGR)
     # below is from cv2 docs
     details = []
     '''
@@ -155,7 +155,7 @@ def feats_detect(vid, min: int = 10000, max: int = 10000000, ksize: int = 7):
             cv2.line(line_image, (x1, y1), (x2, y2), (255, 0, 0), 5)
             details.append({'type': 'line','x1': x1,'y1': y1,'x2/radius': x2,'y2': y2})
     '''
-    circles = cv2.HoughCircles(blur_gray3, cv2.HOUGH_GRADIENT, 1.5, blur_gray3.shape[0]/20, param1=200, param2=600, minRadius=100, maxRadius= int(blur_gray3.shape[0]/1.5))
+    circles = cv2.HoughCircles(morph, cv2.HOUGH_GRADIENT, dp=1, minDist=200, param1=14, param2=55, minRadius=100, maxRadius= int(blur_gray.shape[0]/3))
     if circles is not None:
         circles = np.uint16(np.around(circles))
         for i in circles[0, :]:
@@ -179,5 +179,5 @@ def join_tracks(f: pd.DataFrame, maxdist: int):
         # maybe also optimize area difference between subsequent frames? cost matrix from https://github.com/Tierpsy/tierpsy-tracker/blob/development/tierpsy/analysis/traj_join/joinBlobsTrajectories.py
     return f
 
-batch_track('/Users/graeme')
+batch_track('C:/Users/MBF/Desktop/Dec10, 2026 (ES)')
 
